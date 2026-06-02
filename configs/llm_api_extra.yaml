@@ -1,0 +1,12 @@
+# Extra options passed to trtllm-bench --extra_llm_api_options.
+# These tune the pytorch-backend LLM API at runtime. Conservative defaults
+# tailored for a single RTX 3090 (24GB).
+
+# KV cache memory budget (fraction of free GPU memory).
+# 0.85 leaves headroom for weights + activations on a 24GB card.
+kv_cache_config:
+  free_gpu_memory_fraction: 0.85
+  enable_block_reuse: true
+
+# Inflight batching (default in 1.x but make it explicit).
+# Disable speculative decoding by default — re-enable per-experiment.
