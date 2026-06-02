@@ -1,29 +1,37 @@
 #!/usr/bin/env bash
 # End-to-end benchmark driver for a single model.
 #
-# Phases:
-#   1. Generate synthetic dataset (token-norm-dist).
-#   2. Build TRT engine (BF16 unless -q passed).
-#   3. Start host-side VRAM sampler.
-#   4. Run trtllm-bench throughput against the built engine.
-#   5. Stop sampler, summarize.
+# Two backends (BACKEND env, default pytorch — the TRT-LLM 1.2+ default):
+#   pytorch   No engine build. Runs the checkpoint directly. For quant != bf16,
+#             point at a pre-quantized HF checkpoint (see QUANT_CKPT). KV knobs
+#             still apply via --extra_llm_api_options.
+#   tensorrt  Legacy path: builds a TRT engine with trtllm-bench build -q, then
+#             runs throughput against it. Engines are NOT portable across
+#             TRT-LLM versions; rebuilt per image.
+#
+# Phases: dataset -> (tensorrt: build engine) -> VRAM sampler -> throughput -> summary.
 #
 # Usage:
 #   ./bench/run_bench.sh <model_hf_id> <quant> <isl> <osl> <num_requests> <batch_size> [tag]
 #
-# <quant>: bf16 | W4A16_AWQ | W4A8_AWQ | W8A16 | INT8 | FP8 | NVFP4 (bf16 = no -q flag)
+# <quant>: bf16 | W4A16_AWQ | W4A8_AWQ | W8A16 | INT8 | FP8 | NVFP4
+#   pytorch: bf16 uses raw weights; others need a pre-quantized checkpoint.
+#   tensorrt: passed as -q to the build (bf16 = no -q flag).
 #
-# Runtime KV-cache knobs (env vars, applied via --extra_llm_api_options at throughput):
-#   KV_FRACTION    free_gpu_memory_fraction ceiling   (default 0.85)
-#   KV_MAX_TOKENS  absolute cap on cached tokens       (default: unset = fraction only)
-#   KV_DTYPE       KV cache dtype: auto|fp8|int8|...   (default: unset = auto)
+# Env knobs:
+#   BACKEND        pytorch | tensorrt                  (default pytorch)
+#   QUANT_CKPT     container path to a pre-quantized checkpoint (pytorch, quant!=bf16).
+#                  Default: /workspace/quantized/<slug>_<quant>
+#   KV_FRACTION    free_gpu_memory_fraction ceiling    (default 0.85)
+#   KV_MAX_TOKENS  absolute cap on cached tokens        (default: unset = fraction only)
+#   KV_DTYPE       KV cache dtype (tensorrt rejects this; pytorch only)
 # The binding KV pool size is min(fraction-derived, max_tokens). For a tight
 # footprint set KV_MAX_TOKENS >= batch_size * (isl+osl).
 #
 # Example:
 #   ./bench/run_bench.sh ibm-granite/granite-4.1-8b bf16 1024 256 100 8 smoke
-#   ./bench/run_bench.sh ibm-granite/granite-4.1-8b W4A16_AWQ 1024 256 100 8 awq
 #   KV_MAX_TOKENS=12288 ./bench/run_bench.sh ibm-granite/granite-4.1-8b W4A16_AWQ 1024 256 100 8 capped
+#   BACKEND=tensorrt ./bench/run_bench.sh ibm-granite/granite-4.1-8b W4A16_AWQ 1024 256 100 8 trt
 set -euo pipefail
 
 MODEL_HF_ID="${1:?model HF id required, e.g. ibm-granite/granite-4.1-8b}"
@@ -33,6 +41,7 @@ OSL="${4:-256}"
 NUM_REQ="${5:-100}"
 BATCH="${6:-8}"
 TAG="${7:-bench}"
+BACKEND="${BACKEND:-pytorch}"
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL_SLUG="${MODEL_HF_ID##*/}"
@@ -41,7 +50,7 @@ MAX_SEQ=$(( ISL + OSL ))
 MAX_TOK=$(( ISL * 4 ))
 if [[ $(( BATCH * ISL )) -gt $MAX_TOK ]]; then MAX_TOK=$(( BATCH * ISL )); fi
 
-RUN_ID="${MODEL_SLUG}_${QUANT}_isl${ISL}_osl${OSL}_bs${BATCH}_${TAG}_$(date +%Y%m%d_%H%M%S)"
+RUN_ID="${MODEL_SLUG}_${BACKEND}_${QUANT}_isl${ISL}_osl${OSL}_bs${BATCH}_${TAG}_$(date +%Y%m%d_%H%M%S)"
 RESULTS_HOST="${PROJECT_DIR}/results/${RUN_ID}"
 RESULTS_CTR="/results/${RUN_ID}"
 mkdir -p "$RESULTS_HOST"
@@ -98,27 +107,46 @@ else
   "
 fi
 
-# 2. Engine (skip if exists).
-QUANT_FLAG=""
-if [[ "$QUANT" != "bf16" ]]; then
-  QUANT_FLAG="-q $QUANT"
-fi
-if [[ -f "$ENGINE_HOST/rank0.engine" ]]; then
-  echo "[run_bench] engine already present: $ENGINE_HOST"
-  echo "  ($(du -sh "$ENGINE_HOST" | awk '{print $1}'))"
+# 2. Engine build (tensorrt backend only; pytorch runs the checkpoint directly).
+if [[ "$BACKEND" == "tensorrt" ]]; then
+  QUANT_FLAG=""
+  if [[ "$QUANT" != "bf16" ]]; then
+    QUANT_FLAG="-q $QUANT"
+  fi
+  if [[ -f "$ENGINE_HOST/rank0.engine" ]]; then
+    echo "[run_bench] engine already present: $ENGINE_HOST"
+    echo "  ($(du -sh "$ENGINE_HOST" | awk '{print $1}'))"
+  else
+    echo "[run_bench] building engine ($QUANT)"
+    "${PROJECT_DIR}/docker/run.sh" bash -c "
+      set -e
+      trtllm-bench \
+        --model '$MODEL_HF_ID' \
+        --model_path '$CTR_MODEL_DIR' \
+        --workspace '$QUANT_WS_CTR' \
+        build $QUANT_FLAG \
+          --max_seq_len $MAX_SEQ \
+          --max_batch_size $BATCH \
+          --max_num_tokens $MAX_TOK
+    " 2>&1 | tee "$RESULTS_HOST/build.log"
+  fi
 else
-  echo "[run_bench] building engine ($QUANT)"
-  "${PROJECT_DIR}/docker/run.sh" bash -c "
-    set -e
-    trtllm-bench \
-      --model '$MODEL_HF_ID' \
-      --model_path '$CTR_MODEL_DIR' \
-      --workspace '$QUANT_WS_CTR' \
-      build $QUANT_FLAG \
-        --max_seq_len $MAX_SEQ \
-        --max_batch_size $BATCH \
-        --max_num_tokens $MAX_TOK
-  " 2>&1 | tee "$RESULTS_HOST/build.log"
+  # pytorch: resolve the checkpoint to run. bf16 = raw weights; otherwise a
+  # pre-quantized HF checkpoint (produced offline by ModelOpt) must exist.
+  if [[ "$QUANT" == "bf16" ]]; then
+    CKPT_CTR="$CTR_MODEL_DIR"
+    CKPT_HOST="$HOST_MODEL_DIR"
+  else
+    CKPT_CTR="${QUANT_CKPT:-/workspace/quantized/${MODEL_SLUG}_${QUANT}}"
+    # container /workspace is mounted from $PROJECT_DIR/workspace
+    CKPT_HOST="${PROJECT_DIR}/workspace${CKPT_CTR#/workspace}"
+  fi
+  if [[ ! -d "$CKPT_HOST" ]]; then
+    echo "FATAL: pytorch backend needs a checkpoint at $CKPT_HOST" >&2
+    echo "  For quant != bf16, pre-quantize with ModelOpt first (see bench/quantize.sh)." >&2
+    exit 1
+  fi
+  echo "[run_bench] pytorch checkpoint: $CKPT_HOST ($(du -sh "$CKPT_HOST" | awk '{print $1}'))"
 fi
 
 # 3. VRAM sampler on host (uses host nvidia-smi).
@@ -130,23 +158,42 @@ echo "[run_bench] vram sampler PID=$SAMPLER_PID"
 sleep 1
 
 # 4. Throughput bench.
-"${PROJECT_DIR}/docker/run.sh" bash -c "
-  set -e
-  trtllm-bench \
-    --model '$MODEL_HF_ID' \
-    --model_path '$CTR_MODEL_DIR' \
-    --workspace '$QUANT_WS_CTR' \
-    throughput \
-      --backend tensorrt \
-      --engine_dir '$ENGINE_CTR' \
-      --dataset '$DATASET_CTR' \
-      --num_requests $NUM_REQ \
-      --warmup 2 \
-      --extra_llm_api_options '$LLM_OPTS_CTR' \
-      --report_json '$RESULTS_CTR/report.json' \
-      --output_json '$RESULTS_CTR/output.json' \
-      --request_json '$RESULTS_CTR/per_request.json'
-" 2>&1 | tee "$RESULTS_HOST/throughput.log"
+if [[ "$BACKEND" == "tensorrt" ]]; then
+  "${PROJECT_DIR}/docker/run.sh" bash -c "
+    set -e
+    trtllm-bench \
+      --model '$MODEL_HF_ID' \
+      --model_path '$CTR_MODEL_DIR' \
+      --workspace '$QUANT_WS_CTR' \
+      throughput \
+        --backend tensorrt \
+        --engine_dir '$ENGINE_CTR' \
+        --dataset '$DATASET_CTR' \
+        --num_requests $NUM_REQ \
+        --warmup 2 \
+        --extra_llm_api_options '$LLM_OPTS_CTR' \
+        --report_json '$RESULTS_CTR/report.json' \
+        --output_json '$RESULTS_CTR/output.json' \
+        --request_json '$RESULTS_CTR/per_request.json'
+  " 2>&1 | tee "$RESULTS_HOST/throughput.log"
+else
+  "${PROJECT_DIR}/docker/run.sh" bash -c "
+    set -e
+    trtllm-bench \
+      --model '$MODEL_HF_ID' \
+      --model_path '$CKPT_CTR' \
+      throughput \
+        --backend pytorch \
+        --dataset '$DATASET_CTR' \
+        --num_requests $NUM_REQ \
+        --max_batch_size $BATCH \
+        --warmup 2 \
+        --extra_llm_api_options '$LLM_OPTS_CTR' \
+        --report_json '$RESULTS_CTR/report.json' \
+        --output_json '$RESULTS_CTR/output.json' \
+        --request_json '$RESULTS_CTR/per_request.json'
+  " 2>&1 | tee "$RESULTS_HOST/throughput.log"
+fi
 
 kill -TERM $SAMPLER_PID 2>/dev/null || true
 wait $SAMPLER_PID 2>/dev/null || true

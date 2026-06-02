@@ -1,56 +1,66 @@
 # trt-llm-test
 
-Local TensorRT-LLM testbench. RTX 3090, 24GB VRAM, CUDA 13 host.
+Local TensorRT-LLM testbench for measuring **speed + VRAM** of LLMs on a single
+RTX 3090 (Ampere SM 86, 24 GB, CUDA 13 host). Built to find the minimum-footprint
+config per model so multiple models can eventually be co-located on one card.
 
 ## Decisions
 
 | Topic | Choice | Reason |
 |---|---|---|
-| Install | NGC Docker `nvcr.io/nvidia/tensorrt-llm/release:1.1.0` | Avoids host CUDA 13 / TRT-LLM CUDA 12.x conflict. |
-| Default quant | INT4 AWQ | Required for >8B models on 24GB; baseline for the small ones too. |
-| First model | `ibm-granite/granite-4.1-8b` (`GraniteForCausalLM`) | Pure transformer; TRT-LLM has a `granite` type. |
-| Storage | `./workspace/` (gitignored) | Models, checkpoints, engines all local. |
-| First dimensions | Speed + VRAM | Tool calling and reasoning evals deferred. |
+| Install | NGC Docker (see `docker/run.sh`) | Avoids host CUDA 13 / TRT-LLM CUDA conflict. |
+| Image | `release:1.3.0rc16` | First with Gemma 4 support. RC-quality; rollback target = stable `1.2.0`. |
+| Backend | **pytorch** (default in TRT-LLM 1.2+) | No engine build; runs checkpoints directly. Legacy `tensorrt` build path kept behind `BACKEND=tensorrt`. |
+| Default quant | W4A16 AWQ (`int4_awq`) | Only useful low-bit path on Ampere (see constraints). |
+| Storage | `./workspace/` (gitignored) | Weights, quantized checkpoints, engines all local. |
+| Dimensions | Speed + VRAM | Tool-calling / reasoning evals deferred. |
 
 ## Layout
 
 ```
-bench/         host-side scripts (vram sampler, orchestrator)
-configs/       per-run knobs (kv cache fraction, extra LLM-API options)
-docker/        run.sh wrapper
+bench/         host-side scripts
+  run_bench.sh    end-to-end driver (dataset -> [build] -> VRAM sample -> throughput -> summary)
+  quantize_hf.py  ModelOpt -> unified HF checkpoint (pytorch-backend loadable)
+  quantize.sh     wrapper for the legacy ModelOpt TRT-checkpoint export
+  vram_sampler.py host-side nvidia-smi sampler
+configs/       reference KV/LLM-API option files
+docker/        run.sh container wrapper (override image via TRTLLM_IMAGE)
 results/       per-run output dirs (gitignored)
 workspace/     mounted into container (gitignored)
   models/      raw HF weights
-  checkpoints/ TRT-LLM converted checkpoints (if needed)
-  engines/     built TRT engines (cached by trtllm-bench)
-  datasets/    synthetic prompt datasets for trtllm-bench
+  quantized/   ModelOpt quantized checkpoints (<slug>_<quant>/)
+  datasets/    synthetic prompt datasets
 ```
 
-## Usage (once Docker image is pulled and weights are present)
+## Usage
 
 ```bash
 # Interactive shell in the container
 ./docker/run.sh
 
-# End-to-end benchmark
-./bench/run_bench.sh ibm-granite/granite-4.1-8b int4_awq 1024 256 100 baseline
+# Quantize a model to AWQ (pytorch-backend loadable; standard CausalLM)
+./docker/run.sh bash -c "python3 /bench/quantize_hf.py \
+  --model_dir /workspace/models/<slug> \
+  --output_dir /workspace/quantized/<slug>_W4A16_AWQ --qformat int4_awq --calib_size 128"
+
+# Benchmark (pytorch backend; bf16 = raw weights, W4A16_AWQ = quantized checkpoint)
+KV_MAX_TOKENS=12288 ./bench/run_bench.sh <hf_id> W4A16_AWQ 1024 256 100 8 capped
+#                                          model    quant     isl osl  n  bs tag
 ```
 
-`run_bench.sh` starts the VRAM sampler, generates a synthetic dataset, then
-runs `trtllm-bench throughput` and `trtllm-bench latency` inside the container.
-Results land in `results/<RUN_ID>/`.
+Env knobs: `BACKEND` (pytorch|tensorrt), `KV_FRACTION`, `KV_MAX_TOKENS` (cap KV
+pool tokens), `KV_DTYPE`, `QUANT_CKPT`. Results land in `results/<RUN_ID>/` with a
+per-run `llm_api_options.yaml` for provenance.
 
-## Hardware constraints
+## Hardware constraints (Ampere SM 86)
 
-RTX 3090 = Ampere (SM 86). **No native FP8.** Realistic quant paths:
-- INT4 AWQ (recommended default)
-- INT8 weight-only
-- W8A8 SmoothQuant
-- FP16 / BF16 (only for <=10B models)
+Supported low-bit paths: **W4A16 AWQ**, W4A16 GPTQ. Not usable: NVFP4 / W4A8
+(Hopper/Blackwell), FP8 (listed but 0 FP8 TFLOPS on the 3090 — no acceleration).
+→ **W4A16 AWQ is the choice.** bf16 only fits models up to ~10B.
 
-## Results so far
+## Results
 
-Granite 4.1 8B, ISL 1024 / OSL 256 / 100 req / batch 8:
+Granite 4.1 8B, ISL 1024 / OSL 256 / 100 req / batch 8 (tensorrt backend, image 1.1.0):
 
 | Config | Output tok/s | Peak VRAM | p50 lat |
 |---|---|---|---|
@@ -58,17 +68,36 @@ Granite 4.1 8B, ISL 1024 / OSL 256 / 100 req / batch 8:
 | W4A16_AWQ, KV frac 0.85 | 410 | 22.3 GB | 34 s |
 | W4A16_AWQ, `KV_MAX_TOKENS=12288` | 409 | **7.9 GB** | 35 s |
 
-Key finding: TRT-LLM pre-reserves `free_gpu_memory_fraction` (0.85) of free VRAM
-as the paged KV pool at startup, regardless of need — so AWQ's smaller weights
-were masked by a bigger pool. Capping `max_tokens` to just above
-`batch * (isl+osl)` cut footprint by ~14 GB with no throughput loss. Use this to
-budget VRAM when co-locating models.
+**Key finding — cap the KV pool.** TRT-LLM pre-reserves `free_gpu_memory_fraction`
+(0.85) of free VRAM as the paged KV pool at startup regardless of need, masking
+AWQ's smaller weights. Capping `max_tokens` to just above `batch*(isl+osl)` cut the
+footprint ~14 GB with no throughput loss. Granite is weight-bound at ~7.9 GB
+(4.8 GB AWQ weights + 1.9 GB KV + ~1.2 GB overhead).
 
-## Model VRAM budget (rough, INT4 AWQ + headroom for 8K KV)
+## Progress log
 
-| Model | Weights | Fits? |
-|---|---|---|
-| Granite 4.1 8B | ~5 GB | yes, ample |
-| Gemma 3 27B class | ~14 GB | tight; ~4K context only |
-| Qwen 3 32B class | ~17 GB | very tight; small batch only |
-| Qwen VL | TBD when ID resolved | TBD |
+- **Granite 4.1 8B** benchmarked (above). Repo public: github.com/tabris2015/trt-llm-test.
+- **INT8 KV cache:** not reachable via trtllm-bench (tensorrt runtime rejects
+  `kv_cache.dtype`; build enum has no KV-quant). ~1 GB gain on granite anyway. The
+  pytorch path / `quantize_hf.py --kv_cache_dtype` can bake it in for big models.
+- **Upgraded to image 1.3.0rc16** to chase Gemma 4; refactored `run_bench.sh` for
+  the pytorch backend; added `quantize_hf.py` (the bundled `quantize.py` only emits
+  the legacy TRT checkpoint, which the pytorch backend can't load).
+- **Gemma 4 E4B — NOT VIABLE on 1.3.0rc16.** The rc/stack are sound (bf16 loads
+  fully), but Gemma 4's days-old quant support is broken: ModelOpt's
+  `export_hf_checkpoint` rewrites the attention weights in a layout the gemma4
+  loader can't consume (fails on `o_proj` / fused `qkv` with factor-of-2 shape
+  mismatches, even with attention left in bf16). Also needed `*per_layer*` excluded
+  (PLE gates). Parked pending upstream fixes; raw weights kept.
+- **Pivoting to Qwen3-8B** (standard CausalLM, no multimodal/PLE/fusion baggage) as
+  the granite peer, on the same 1.3.0rc16 image.
+
+## Next steps
+
+1. Self-quantize `Qwen/Qwen3-8B` to W4A16 AWQ via `quantize_hf.py`, capped
+   throughput run (ISL1024/OSL256/bs8) → compare footprint & tok/s to granite.
+2. Re-baseline granite on 1.3.0rc16 (tensorrt build) for a same-stack comparison.
+3. Pick a VLM for the eventual co-location pair; revisit Gemma 4 when its TRT-LLM
+   quant path matures.
+4. Deferred: tool-calling / reasoning evals; `trtllm-serve` co-location with
+   per-model VRAM budgets.

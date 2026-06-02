@@ -14,7 +14,9 @@
 #   ~/.cache/huggingface -> /root/.cache/huggingface  (re-use HF downloads)
 set -euo pipefail
 
-IMAGE="${TRTLLM_IMAGE:-nvcr.io/nvidia/tensorrt-llm/release:1.1.0}"
+# 1.3.0rc16: first release with Gemma 4 (E4B) support. RC-quality; rollback
+# target if unstable is 1.2.0 (which lacks Gemma 4). Override with TRTLLM_IMAGE.
+IMAGE="${TRTLLM_IMAGE:-nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc16}"
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 DETACH=""
